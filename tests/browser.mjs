@@ -199,17 +199,22 @@ try{
     await p.locator('.records tbody').getByText('Последняя страница',{exact:true}).waitFor();
   });
   await report('Модалка таблицы читает JSON, сохраняет схему и открывает карточку по UUID',async()=>{
-    const result=await p.evaluate(()=>NSDAnalytics.openTable(({cursor})=>{
-      const total=5001,start=Number(cursor??0),end=Math.min(start+1000,total);
-      const rows=Array.from({length:end-start},(_,i)=>({
-        uuid:'table$'+(start+i), status:start+i===5000?'Последняя заявка':'Закрыта', internal:'omit'
-      }));
-      const page={rows,nextCursor:end<total?String(end):null};
-      if(cursor===null)Object.assign(page,{version:1,total,columns:[
-        {code:'status',title:'Статус',type:'string'},{code:'dueAt',title:'Срок',type:'date'}
-      ]});
-      return JSON.stringify(page);
-    },{title:'Список заявок',onOpenObject:row=>{window.openedTableObject=row.uuid;}}));
+    await p.addScriptTag({path:resolve('groovy/integration/receive.js')});
+    const result=await p.evaluate(()=>{
+      registerAnalyticsTableSource(({scope,cursor,signal})=>{
+        if(scope!=='tickets-report'||!(signal instanceof AbortSignal))throw new Error('Invalid request');
+        const total=5001,start=Number(cursor??0),end=Math.min(start+1000,total);
+        const rows=Array.from({length:end-start},(_,i)=>({
+          uuid:'table$'+(start+i), status:start+i===5000?'Последняя заявка':'Закрыта', internal:'omit'
+        }));
+        const page={rows,nextCursor:end<total?String(end):null};
+        if(cursor===null)Object.assign(page,{version:1,total,columns:[
+          {code:'status',title:'Статус',type:'string'},{code:'dueAt',title:'Срок',type:'date'}
+        ]});
+        return JSON.stringify(page);
+      },{onOpenObject:row=>{window.openedTableObject=row.uuid;}});
+      return window.openNsdAnalyticsList('tickets-report','Список заявок');
+    });
     assert.deepEqual(result,{count:5001,mode:'worker'});
     assert.ok(await p.getByRole('dialog',{name:'Список заявок',exact:true}).isVisible());
     await btn('Объекты').click();await ready();

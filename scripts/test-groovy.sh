@@ -7,3 +7,4 @@ java -cp "$GROOVY_JAR" org.codehaus.groovy.tools.FileSystemCompiler -d "$classes
 java -cp "$classes:$GROOVY_JAR" groovy.ui.GroovyMain groovy/examples/PrepareOperation.groovy
 java -cp "$classes:$GROOVY_JAR" groovy.ui.GroovyMain tests/ProjectionTest.groovy
 java -cp "$classes:$GROOVY_JAR" groovy.ui.GroovyMain tests/TableAnalyticsEventTest.groovy
+java -cp "$GROOVY_JAR" groovy.ui.GroovyMain tests/AnalyticsSourceModuleTest.groovy

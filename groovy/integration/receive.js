@@ -6,3 +6,19 @@ function receiveAnalyticsPayload(payload, trustedOptions) {
   }
   return window.NSDAnalytics.open(JSON.parse(payload), trustedOptions);
 }
+
+// Register one trusted transport in the same window that hosts the list action.
+function registerAnalyticsTableSource(requestPage, trustedOptions = {}) {
+  if (typeof requestPage !== 'function') {
+    throw new Error('Укажите функцию запроса страниц аналитики');
+  }
+  window.openNsdAnalyticsList = async function (scope, title) {
+    if (typeof scope !== 'string' || !scope.trim() || scope.length > 2048) {
+      throw new Error('Некорректный контекст аналитики списка');
+    }
+    return window.NSDAnalytics.openTable(
+      ({cursor, signal}) => requestPage({scope, cursor, signal}),
+      title == null ? trustedOptions : {...trustedOptions, title}
+    );
+  };
+}

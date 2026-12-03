@@ -7,6 +7,8 @@ class AnalyticsPayload {
     static final int MAX_BYTES = 16 * 1024 * 1024
     static final int MAX_PAGE_ROWS = 2000
     static final int MAX_PAGE_BYTES = 4 * 1024 * 1024
+    static final int MAX_EVENT_ROWS = 1000
+    static final int MAX_EVENT_BYTES = 1024 * 1024
 
     private static final List TYPES = ['string', 'number', 'boolean', 'date', 'array', 'object', 'reference', 'mixed'].asImmutable()
 
@@ -23,12 +25,36 @@ class AnalyticsPayload {
     static String encodeTablePage(Iterable records, Collection<Map> visibleColumns, Integer total, String nextCursor,
                                   Closure<Boolean> mayReadRow, Closure<Boolean> mayReadField,
                                   Closure readProjectedField) {
-        if (records == null || !visibleColumns || visibleColumns.size() > 96) {
+        if (records == null || !visibleColumns) {
             throw new IllegalArgumentException('Invalid list page or column count')
         }
         if (total != null && (total < 0 || total > MAX_ROWS)) throw new IllegalArgumentException('Invalid list total')
         if (nextCursor != null && (!nextCursor || nextCursor.length() > 2048)) {
             throw new IllegalArgumentException('Invalid list cursor')
+        }
+        List<Map> columns = normalizeColumns(visibleColumns)
+        List<String> names = columns.collect { it.code }
+        if (!names.contains('uuid')) names.add('uuid')
+        String prefix = total == null ? '{"rows":[' :
+            '{"version":1,"total":' + total + ',"columns":' + JsonOutput.toJson(columns) + ',"rows":['
+        String suffix = '],"nextCursor":' + JsonOutput.toJson(nextCursor) + '}'
+        encodeRows(records, names, mayReadRow, mayReadField, readProjectedField, prefix, suffix,
+            MAX_PAGE_ROWS, MAX_PAGE_BYTES, true)
+    }
+
+    static String encodeEvent(Iterable records, Collection<Map> visibleColumns, String title,
+                              Closure<Boolean> mayReadRow, Closure<Boolean> mayReadField,
+                              Closure readProjectedField) {
+        List<Map> columns = normalizeColumns(visibleColumns)
+        Map options = [title:columnText(title, 'Аналитика по текущей таблице'), columns:columns]
+        String suffix = '],"config":' + JsonOutput.toJson(options) + '}'
+        encodeRows(records, columns.collect { it.code }, mayReadRow, mayReadField, readProjectedField,
+            '{"rows":[', suffix, MAX_EVENT_ROWS, MAX_EVENT_BYTES, false)
+    }
+
+    private static List<Map> normalizeColumns(Collection<Map> visibleColumns) {
+        if (visibleColumns == null || visibleColumns.size() > 96) {
+            throw new IllegalArgumentException('Invalid list column count')
         }
         List<Map> columns = visibleColumns.collect { column ->
             if (!(column instanceof Map) || !validKey(column.code) || !(column.type in TYPES)) {
@@ -39,12 +65,7 @@ class AnalyticsPayload {
         }
         List<String> names = columns.collect { it.code }
         if (names.toSet().size() != names.size()) throw new IllegalArgumentException('Duplicate list column')
-        if (!names.contains('uuid')) names.add('uuid')
-        String prefix = total == null ? '{"rows":[' :
-            '{"version":1,"total":' + total + ',"columns":' + JsonOutput.toJson(columns) + ',"rows":['
-        String suffix = '],"nextCursor":' + JsonOutput.toJson(nextCursor) + '}'
-        encodeRows(records, names, mayReadRow, mayReadField, readProjectedField, prefix, suffix,
-            MAX_PAGE_ROWS, MAX_PAGE_BYTES, true)
+        columns
     }
 
     private static String columnText(Object value, String fallback) {
