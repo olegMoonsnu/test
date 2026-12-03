@@ -6,3 +6,4 @@ trap 'rm -rf "$classes"' EXIT
 java -cp "$GROOVY_JAR" org.codehaus.groovy.tools.FileSystemCompiler -d "$classes" groovy/integration/AnalyticsPayload.groovy
 java -cp "$classes:$GROOVY_JAR" groovy.ui.GroovyMain groovy/examples/PrepareOperation.groovy
 java -cp "$classes:$GROOVY_JAR" groovy.ui.GroovyMain tests/ProjectionTest.groovy
+java -cp "$classes:$GROOVY_JAR" groovy.ui.GroovyMain tests/TableAnalyticsEventTest.groovy
