@@ -9,7 +9,7 @@ self.onmessage=async event=>{
     let value;
     if(cmd==='hello') value=true;
     else if(cmd==='begin') data=new Dataset(payload);
-    else if(cmd==='append') data.append(payload);
+    else if(cmd==='append') data.append(payload.batch,payload.objectIds);
     else if(cmd==='finish') value=data.finish();
     else value=await data.run(cmd,payload,token);
     self.postMessage({id,value});

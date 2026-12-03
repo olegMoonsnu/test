@@ -58,8 +58,9 @@
 |---|---|
 | [Установка](docs/installation.md) | Демо без сервера, промышленный файл, сборка и команды проверок. |
 | [Naumen и Groovy](docs/nsd-integration.md) | Граница прав, пакетная проекция, безопасная сериализация и точка привязки реального вызова JavaScript. |
+| [Аналитика действующего списка](docs/nsd-list-analytics.md) | Модалка таблицы, постраничный клиент и серверный мост для NSD 4.17. |
 | [Настройки](docs/configuration.md) | Типы и поля, обработка массивов, фильтры, виджеты, темы, локализация, карточки, встраивание. |
-| [Публичный API](docs/api-reference.md) | open, update, close, destroy, exportConfig, importConfig. |
+| [Публичный API](docs/api-reference.md) | open, openTable, openPaged, update, close, destroy, exportConfig, importConfig. |
 | [Формулы](docs/statistics.md) | Пустые значения, критерий выбросов, знаменатели, неаддитивные итоги и числовые ограничения. |
 | [Архитектура](docs/architecture.md) · [Исследование](docs/research.md) | Движки, протокол запросов, решения и ссылки на первоисточники. |
 | [Безопасность](docs/security.md) | Модель доверия, защита DOM, импорта, локальных настроек, ссылок и табличных выгрузок. |

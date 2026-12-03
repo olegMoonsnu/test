@@ -690,12 +690,14 @@
   var Dataset = class {
     constructor(config2) {
       this.rows = [];
+      this.objectIds = [];
       this.schema = new Schema(config2);
       this.views = new Cache(6);
       this.results = new Cache(24);
     }
-    append(batch) {
+    append(batch, objectIds) {
       check(this.rows.length + batch.length <= LIMIT.rows, "Превышен лимит объектов");
+      if (objectIds) this.objectIds.push(...objectIds);
       for (const row of batch) {
         this.schema.observe(row);
         this.rows.push(row);
@@ -736,7 +738,11 @@
       return this.views.set(key, Uint32Array.from(ids));
     }
     async run(command, q = {}, token) {
-      if (command === "detail") return this.rows[q.id] ?? null;
+      if (command === "detail") {
+        const row = this.rows[q.id] ?? null;
+        const uuid = this.objectIds[q.id];
+        return uuid === void 0 ? row : { ...row, uuid };
+      }
       const ids = await this.view(q, token);
       if (command === "page") {
         const start = Math.max(0, q.start || 0), limit = Math.min(Math.max(1, q.limit || 40), 2048);
@@ -761,6 +767,90 @@
     }
   };
 
+  // src/core/pages.js
+  async function requestTablePage(request, params) {
+    const { cursor, signal } = params;
+    signal.throwIfAborted();
+    const controller = new AbortController();
+    let cancel, timer;
+    const interrupted = new Promise((_, reject) => {
+      cancel = () => {
+        controller.abort(signal.reason);
+        reject(signal.reason);
+      };
+      signal.addEventListener("abort", cancel, { once: true });
+      timer = setTimeout(() => {
+        controller.abort(new Error("Список не ответил за 30 секунд. Повторите загрузку."));
+        reject(controller.signal.reason);
+      }, 3e4);
+    });
+    let page;
+    try {
+      page = await Promise.race([interrupted, Promise.resolve().then(() => {
+        controller.signal.throwIfAborted();
+        return request({ cursor, signal: controller.signal });
+      })]);
+    } catch (error) {
+      signal.throwIfAborted();
+      controller.signal.throwIfAborted();
+      throw new Error("Не удалось получить данные списка. Повторите загрузку или обновите список.", { cause: error });
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", cancel);
+    }
+    signal.throwIfAborted();
+    if (typeof page === "string") {
+      const maxBytes = 4 * 1024 * 1024;
+      check(
+        page.length <= maxBytes && new TextEncoder().encode(page).length <= maxBytes,
+        "Ответ сервера превышает 4 МиБ. Уменьшите размер страницы."
+      );
+      try {
+        page = JSON.parse(page);
+      } catch {
+        throw new Error("Сервер вернул ответ в неверном формате");
+      }
+    }
+    check(
+      plain(page) && Array.isArray(page.rows) && page.rows.length <= 2e3 && (page.nextCursor === null || typeof page.nextCursor === "string" && page.nextCursor.length <= 2048),
+      "Сервер вернул некорректную страницу списка"
+    );
+    return page;
+  }
+  async function* readPages(loadPage, total, signal) {
+    const cursors = /* @__PURE__ */ new Set();
+    const ids = /* @__PURE__ */ new Set();
+    let cursor = null;
+    do {
+      signal.throwIfAborted();
+      const page = await loadPage({ cursor, signal });
+      signal.throwIfAborted();
+      check(plain(page) && Array.isArray(page.rows), "Источник вернул некорректную страницу");
+      const { rows, nextCursor } = page;
+      check(ids.size + rows.length <= total, "Источник вернул больше объектов, чем заявлено");
+      for (let index = 0; index < rows.length; index++) {
+        const row = readOwn(rows, index);
+        check(plain(row), "Строка страницы должна быть объектом");
+        const uuid = readOwn(row, "uuid");
+        check(typeof uuid === "string" && uuid.trim(), "В строке страницы отсутствует UUID");
+        check(!ids.has(uuid), "В выборке повторяется UUID объекта");
+        ids.add(uuid);
+      }
+      if (nextCursor === null) {
+        check(ids.size === total, "Источник завершил выдачу до получения всех объектов");
+      } else {
+        check(
+          typeof nextCursor === "string" && nextCursor && !cursors.has(nextCursor),
+          "Источник вернул некорректный или повторный курсор"
+        );
+        check(rows.length > 0 && ids.size < total, "Курсор не соответствует размеру выборки");
+        cursors.add(nextCursor);
+      }
+      yield rows;
+      cursor = nextCursor;
+    } while (cursor !== null);
+  }
+
   // src/core/session.js
   function readPath(row, code2) {
     if (own(row, code2)) return readOwn(row, code2);
@@ -777,14 +867,45 @@
       this.pending = /* @__PURE__ */ new Map();
       this.life = { cancelled: false };
       this.mode = "main";
+      this.requests = new AbortController();
     }
     async load(rows, cfg, options = {}, progress = () => {
     }) {
       check(Array.isArray(rows) && rows.length <= LIMIT.rows, "Ожидается массив до 100 000 объектов");
-      if (rows.length >= 5e3 && options.worker !== false && typeof Worker === "function" && true) {
+      return this.loadBatches([rows], rows.length, cfg, options, progress);
+    }
+    async loadTable(request, cfg, options, progress) {
+      let first = await requestTablePage(request, { cursor: null, signal: this.requests.signal });
+      const { total, columns } = first;
+      check(first.version === 1, "Неподдерживаемая версия ответа списка");
+      check(
+        Array.isArray(columns) && columns.length && columns.length <= LIMIT.columns && columns.every((column) => plain(column) && typeof column.type === "string"),
+        "Сервер должен передать от 1 до 96 колонок списка с типами"
+      );
+      const tableConfig = config({ ...cfg, columns, includeUnlisted: false });
+      const loadPage = (params) => {
+        if (params.cursor !== null) return requestTablePage(request, params);
+        const page = first;
+        first = null;
+        return page;
+      };
+      const result = await this.loadPaged({ total, loadPage }, tableConfig, options, progress, true);
+      return { ...result, tableConfig };
+    }
+    async loadPaged({ total, loadPage }, cfg, options = {}, progress = () => {
+    }, table = false) {
+      check(
+        Number.isSafeInteger(total) && total >= 0 && total <= LIMIT.rows,
+        "Для локального отчёта укажите точное количество от 0 до 100 000 объектов"
+      );
+      check(typeof loadPage === "function", "Укажите функцию загрузки страницы");
+      return this.loadBatches(readPages(loadPage, total, this.requests.signal), total, cfg, options, progress, table);
+    }
+    async loadBatches(pages, total, cfg, options, progress, table = false) {
+      if (total >= 5e3 && options.worker !== false && typeof Worker === "function" && true) {
         let timer;
         try {
-          const url = URL.createObjectURL(new Blob(['(()=>{var N=Object.freeze({rows:1e5,columns:96,depth:8,list:128,text:16384,bytes:67108864,config:131072,groups:12e3,updates:3e6,cells:12e3,fanout:64,widgets:32,filters:80,exportBytes:33554432});var B=(r,t)=>Object.prototype.hasOwnProperty.call(r,t);function M(r,t){if(!r)throw new Error(t)}function x(r,t){if(!t)return;if(B(r,t))return r[t];let e=r;for(let i of t.split(".")){if(!e||typeof e!="object"||!B(e,i))return;e=e[i]}return e}var S=r=>r==null||r===""||Array.isArray(r)&&!r.length;function k(r){if(typeof r=="number")return Number.isFinite(new Date(r).getTime())?r:null;if(typeof r!="string")return null;let t=/^(\\d{4})-(\\d\\d)-(\\d\\d)(?:T\\d\\d:\\d\\d(?::\\d\\d(?:\\.\\d{1,3})?)?(?:Z|[+-]\\d\\d:\\d\\d))?$/.exec(r);if(!t)return null;let e=new Date(t[1]+"-"+t[2]+"-"+t[3]+"T00:00:00Z");if(!Number.isFinite(+e)||e.getUTCDate()!==+t[3])return null;let i=Date.parse(r);return Number.isFinite(i)?i:null}function O(r){return r==null?"null":Array.isArray(r)?"a"+JSON.stringify([...new Set(r.map(O))].sort()):typeof r=="object"?typeof r.uuid=="string"?"r"+JSON.stringify(r.uuid):"o"+JSON.stringify(Object.keys(r).sort().map(t=>[t,O(r[t])])):typeof r+":"+JSON.stringify(r)}function A(r){return r==null?"∅":Array.isArray(r)?[...new Set(r.map(A))].sort().join(", ")||"∅":typeof r=="object"?typeof r.uuid=="string"?typeof r.title=="string"?r.title:r.uuid:JSON.stringify(r):typeof r=="boolean"?r?"Да":"Нет":String(r)}function tt(r,t){return Array.isArray(r)?"array":typeof r=="object"?typeof r.uuid=="string"?"reference":"object":typeof r=="string"&&k(r)!==null||typeof r=="number"&&/(?:At|Date|Дата)$/i.test(t)&&Math.abs(r)>=1e11&&k(r)!==null?"date":typeof r}var J=class{constructor(t){this.declared=new Map(t.columns.map(e=>[e.code,e])),this.types=new Map(t.columns.map(e=>[e.code,null])),this.discover=t.includeUnlisted||!t.columns.length}observe(t){if(this.discover)for(let e of Object.keys(t))this.types.has(e)||(M(this.types.size<N.columns,"Слишком много уникальных полей"),this.types.set(e,null));for(let[e,i]of this.types){if(this.declared.get(e)?.type||i==="mixed")continue;let n=x(t,e);if(S(n))continue;let l=tt(n,e);this.types.set(e,i&&i!==l?"mixed":l)}}finish(){return Array.from(this.types,([t,e])=>({code:t,title:t,...this.declared.get(t),type:this.declared.get(t)?.type||e||"string"}))}};function E(r,t){let e=x(r,t.field);if(t.bucket&&t.bucket!=="none"){let l=k(e);if(l===null)e=null;else{let u=new Date(l);t.bucket==="week"&&u.setUTCDate(u.getUTCDate()-(u.getUTCDay()+6)%7);let a=t.bucket==="year"?4:t.bucket==="month"?7:10;e=u.toISOString().slice(0,a)}}let i=Array.isArray(e)&&t.mode!=="set"?t.mode==="first"?e.slice(0,1):e:[e],n=new Map;for(let l of i.length?i:[null]){let u=O(l);n.has(u)||n.set(u,{key:u,text:A(l)})}return[...n.values()]}function z(r,t){let e=[[]];for(let i of t){let n=E(r,i);M(e.length*n.length<=N.fanout,"Превышен лимит комбинаций одной строки"),e=e.flatMap(l=>n.map(u=>[...l,u]))}return e}var L=r=>JSON.stringify(r.map(t=>t.key)),V=(r,t)=>t.map((e,i)=>({dim:r[i],key:e.key}));var W={ne:"eq",notContains:"contains",notIn:"in"};function et(r,t){return r==null?null:t==="number"?typeof r=="number"&&Number.isFinite(r)?r:null:t==="date"?k(r):t==="boolean"?typeof r=="boolean"?r:null:typeof r=="object"&&typeof r.uuid=="string"?r.uuid:typeof r=="object"?O(r):r}function K(r,t){if(!r)return()=>!0;if(r.rules){let o=r.rules.map(s=>K(s,t));return o.length?r.join==="or"?s=>o.some(c=>c(s)):s=>o.every(c=>c(s)):()=>!0}let{field:e,op:i,value:n}=r,l=t.get(e)?.type,u=o=>et(o,l),a=W[i]||i,f=u(Array.isArray(n)?n[0]:n),m=u(Array.isArray(n)?n[1]:null),h=new Set((Array.isArray(n)?n:[n]).map(u)),p=String(n??"").toLocaleLowerCase(),g=o=>{let s=u(o);if(a==="eq"||a==="bool")return s===f&&(s!==null||n===null);if(a==="in")return h.has(s)&&(s!==null||Array.isArray(n)&&n.includes(null));if(s===null)return!1;switch(a){case"gt":return f!==null&&s>f;case"gte":return f!==null&&s>=f;case"lt":return f!==null&&s<f;case"lte":return f!==null&&s<=f;case"between":return f!==null&&m!==null&&s>=f&&s<=m;case"dateRange":{let c=k(o),d=k(n[0]),y=k(n[1]),w=typeof n[1]=="string"&&n[1].length===10?y+864e5-1:y;return c!==null&&d!==null&&y!==null&&c>=d&&c<=w}default:{let c=A(o).toLocaleLowerCase();return a==="starts"?c.startsWith(p):a==="ends"?c.endsWith(p):c.includes(p)}}};return o=>{let s=x(o,e);if(i==="filled"||i==="empty")return S(s)===(i==="empty");let c=Array.isArray(s)?s.some(g):g(s);return W[i]?!c:c}}function Z(r,t){return t.every(e=>{if(e.dim)return E(r,e.dim).some(n=>n.key===e.key);let i=x(r,e.field);return e.index!==void 0?!1:Number.isFinite(i)&&i>=e.low&&(e.inclusive?i<=e.high:i<e.high)})}var rt=()=>new Promise(r=>setTimeout(r,0));function nt(){let r=new Error("Вычисление отменено");throw r.name="AbortError",r}function G(r){r?.cancelled&&nt()}async function F(r,t,e){let i=performance.now()+12;for(let n=0;n<r.length;n++)t(r[n],n),(n&511)===511&&performance.now()>=i&&(await rt(),G(e),i=performance.now()+12);G(e)}var T=class{constructor(t){this.limit=t,this.entries=new Map}get(t){if(!this.entries.has(t))return;let e=this.entries.get(t);return this.entries.delete(t),this.entries.set(t,e),e}set(t,e){return this.entries.delete(t),this.entries.set(t,e),this.entries.size>this.limit&&this.entries.delete(this.entries.keys().next().value),e}};function D(r,t){if(!r.length)return null;let e=(r.length-1)*t,i=Math.floor(e),n=e-i;return n?r[i]*(1-n)+r[i+1]*n:r[i]}function U(r,t){if(!Number.isFinite(r)||!Number.isFinite(t)||t===0)return null;let e=(r-t)/Math.abs(t)*100;return Number.isFinite(e)?e:null}function it(r,t){let e=r.length-1;for(;e>0&&r[e]>t;)e--;return e}function H(r){if(!r.length)return null;let t=r.slice().sort((f,m)=>f-m),e=D(t,.25),i=D(t,.75),n=i-e,l=e-1.5*n,u=i+1.5*n,a=t.filter(f=>f<l||f>u);return{q1:e,q3:i,median:D(t,.5),min:t.find(f=>f>=l),max:t[it(t,u)],lower:l,upper:u,outliers:a}}var j=class{constructor(t){this.m=t,this.n=this.mean=this.m2=this.total=this.correction=0,this.low=1/0,this.high=-1/0,["distinct","mode"].includes(t.op)&&(this.freq=new Map),["median","percentile"].includes(t.op)&&(this.samples=[])}add(t){if(this.m.op==="count"){(!this.m.field||!S(t))&&this.n++;return}if(S(t))return;if(this.freq){let u=O(t),a=this.freq.get(u);a?a.n++:this.freq.set(u,{value:t,n:1});return}if(!Number.isFinite(t))return;if(this.n++,this.samples){this.samples.push(t);return}this.low=Math.min(this.low,t),this.high=Math.max(this.high,t);let i=t-this.mean;this.mean=Number.isFinite(i)?this.mean+i/this.n:this.mean*((this.n-1)/this.n)+t/this.n,this.m2+=i*(t-this.mean);let n=t-this.correction,l=this.total+n;this.correction=l-this.total-n,this.total=l}result(){let t=this.m.op;if(t==="count")return this.n;if(t==="distinct")return this.freq.size;if(t==="mode"){let n=null;for(let l of this.freq.values())(!n||l.n>n.n)&&(n=l);return n?.value??null}if(!this.n)return null;if(this.samples)return D(this.samples.sort((n,l)=>n-l),t==="median"?.5:this.m.p);let i={sum:this.total,avg:this.mean,min:this.low,max:this.high,variance:Math.max(0,this.m2/this.n),stddev:Math.sqrt(Math.max(0,this.m2/this.n))}[t];return Number.isFinite(i)?i:null}};async function R(r,t,e,i){let n=0,l=new Map,u=new j(e.measure);await F(t,o=>{let s=r[o],c=x(s,e.measure.field);u.add(c);let d=z(s,e.dims);n+=d.length,M(n<=N.updates,"Превышен лимит обновлений групп");for(let y of d){let w=L(y),b=l.get(w);b||(M(l.size<N.groups,"Слишком много групп. Уточните фильтр или укрупните период."),b={path:y,acc:new j(e.measure)},l.set(w,b)),b.acc.add(c)}},i);let a=Array.from(l.values(),o=>({path:o.path,value:o.acc.result(),terms:V(e.dims,o.path)})),f=(o,s)=>o.path.map(c=>c.text).join(" / ").localeCompare(s.path.map(c=>c.text).join(" / "),"ru",{numeric:!0});a.sort((o,s)=>{if(e.order==="key")return f(o,s);if(o.value==null||s.value==null)return+(o.value==null)-+(s.value==null)||f(o,s);let c=typeof o.value=="number"&&typeof s.value=="number"?o.value-s.value:A(o.value).localeCompare(A(s.value));return(e.order==="asc"?c:-c)||f(o,s)});let m=a.length,h=a.reduce((o,s)=>o+(Number.isFinite(s.value)?s.value:0),0),p=0,g=null;for(let o of a){let s=o.value;o.raw=s,o.percent=Number.isFinite(s)&&Number.isFinite(h)&&h!==0?s/h*100:null,Number.isFinite(s)&&(p+=s),e.transform==="percent"&&(o.value=o.percent),e.transform==="cumulative"&&(o.value=Number.isFinite(s)&&Number.isFinite(p)?p:null),e.transform==="delta"&&(o.value=U(s,g)),g=s}return a=a.slice(0,e.limit),{kind:"group",groups:a,total:u.result(),rows:t.length,count:m,omitted:m-a.length}}async function Q(r,t,e,i){let n=[],l=[],u=0,a=1/0,f=-1/0,m=(()=>{let o=71;return()=>(o=Math.imul(o,1664525)+1013904223>>>0)/4294967296})();if(await F(t,o=>{let s=r[o],c=x(s,e.x||e.measure.field);if(Number.isFinite(c))if(e.type==="scatter"){let d=x(s,e.y);if(!Number.isFinite(d))return;u++;let y={x:c,y:d,id:o},w=u<=500?u-1:Math.floor(m()*u);w<500&&(l[w]=y)}else n.push(c),a=Math.min(a,c),f=Math.max(f,c)},i),e.type==="scatter")return{kind:"scatter",points:l,count:u,omitted:u-l.length};if(e.type==="box"){let o=H(n);return o&&(o.outlierCount=o.outliers.length,o.outliers=o.outliers.slice(0,64)),{kind:"box",box:o,count:n.length,field:e.x||e.measure.field}}if(!n.length)return{kind:"group",groups:[],count:0,omitted:0};let h=a===f?1:Math.min(e.limit,Math.ceil(Math.sqrt(n.length))),p=(f-a)/h;M(Number.isFinite(p),"Диапазон чисел превышает точность гистограммы");let g=Array.from({length:h},(o,s)=>{let c=a+s*p,d=s===h-1?f:a+(s+1)*p;return{path:[{key:String(s),text:Number(c.toPrecision(4))+"…"+Number(d.toPrecision(4))}],value:0,terms:[{field:e.x||e.measure.field,low:c,high:d,inclusive:s===h-1}]}});for(let o of n)g[p?Math.min(h-1,Math.floor((o-a)/p)):0].value++;return{kind:"group",groups:g,count:h,total:n.length,omitted:0}}function X(r,t){let e=new Map([["[]",[]]]);for(let i of z(r,t))for(let n=1;n<=i.length;n++){let l=i.slice(0,n);e.set(L(l),l)}return e}async function Y(r,t,e,i){let n=new Map([["[]",[]]]),l=new Map([["[]",[]]]),u=new Map,a=0,f=()=>e.measures.map(p=>new j(p));u.set(JSON.stringify(["[]","[]"]),f()),await F(t,p=>{let g=r[p],o=X(g,e.rows),s=X(g,e.cols);M(o.size*s.size<=N.fanout*12,"Слишком много комбинаций в сводной"),a+=o.size*s.size*e.measures.length,M(a<=N.updates,"Слишком много обновлений ячеек. Сократите число мер, уровней или строк.");let c=e.measures.map(d=>x(g,d.field));for(let[d,y]of o){n.set(d,y);for(let[w,b]of s){l.set(w,b);let I=JSON.stringify([d,w]),C=u.get(I);C||(M((u.size+1)*e.measures.length<=N.cells,"Слишком много ячеек сводной. Сократите измерения или выборку."),C=f(),u.set(I,C)),C.forEach((v,q)=>v.add(c[q]))}}},i);let m=Object.create(null);for(let[p,g]of u)m[p]=g.map(o=>o.result());function h(p,g){let o=new Map;for(let[d,y]of p){if(!y.length)continue;let w=L(y.slice(0,-1));o.has(w)||o.set(w,[]),o.get(w).push({key:d,path:y})}let s=[];function c(d){let y=o.get(d)||[],w=b=>m[JSON.stringify(g==="rows"?[b.key,"[]"]:["[]",b.key])]?.[0];y.sort((b,I)=>(e.order==="key"?0:(Number(w(b))-Number(w(I)))*(e.order==="asc"?1:-1))||b.path[b.path.length-1].text.localeCompare(I.path[I.path.length-1].text,"ru",{numeric:!0}));for(let b of y)s.push(b),c(b.key)}return c("[]"),[...s,{key:"[]",path:[]}]}return{kind:"pivot",rows:h(n,"rows"),cols:h(l,"cols"),values:m,rowsCount:t.length}}var P=class{constructor(t){this.rows=[],this.schema=new J(t),this.views=new T(6),this.results=new T(24)}append(t){M(this.rows.length+t.length<=N.rows,"Превышен лимит объектов");for(let e of t)this.schema.observe(e),this.rows.push(e)}finish(){return this.columns=this.schema.finish(),this.fields=new Map(this.columns.map(t=>[t.code,t])),this.all=Uint32Array.from({length:this.rows.length},(t,e)=>e),{columns:this.columns,count:this.rows.length}}async view(t,e){let i=JSON.stringify([t.filters||[],t.terms||[],t.search||"",t.sort||null]),n=this.views.get(i);if(n)return n;let l=(t.filters||[]).filter(Boolean).map(m=>K(m,this.fields)),u=t.terms||[],a=(t.search||"").toLocaleLowerCase();if(!l.length&&!u.length&&!a&&!t.sort)return this.all;let f=[];if(await F(this.all,m=>{let h=this.rows[m];l.every(p=>p(h))&&(!u.length||Z(h,u))&&(!a||this.columns.some(p=>A(x(h,p.code)).toLocaleLowerCase().includes(a)))&&f.push(m)},e),t.sort){let{code:m,desc:h}=t.sort,p=this.fields.get(m)?.type,g=new Intl.Collator("ru",{numeric:!0}),o=s=>{let c=x(s,m);return p==="date"?k(c):c};f.sort((s,c)=>{let d=o(this.rows[s]),y=o(this.rows[c]);if(d==null||y==null)return+(d==null)-+(y==null)||s-c;let w=typeof d=="number"&&typeof y=="number"?d-y:g.compare(A(d),A(y));return(h?-w:w)||s-c})}return this.views.set(i,Uint32Array.from(f))}async run(t,e={},i){if(t==="detail")return this.rows[e.id]??null;let n=await this.view(e,i);if(t==="page"){let f=Math.max(0,e.start||0),m=Math.min(Math.max(1,e.limit||40),2048);return{count:n.length,items:Array.from(n.subarray(f,f+m),h=>({id:h,row:this.rows[h]}))}}if(t==="size")return n.length;let l=JSON.stringify([t,e]),u=this.results.get(l);if(u)return u;let a;if(t==="pivot")a=await Y(this.rows,n,e.spec,i);else if(t==="chart")a=["scatter","histogram","box"].includes(e.w.type)?await Q(this.rows,n,e.w,i):await R(this.rows,n,e.w,i);else if(t==="periods"){let f=async p=>{let g=await this.view({...e,filters:[...e.filters||[],{field:e.field,op:"dateRange",value:p}]},i);return(await R(this.rows,g,{dims:[],measure:e.measure,limit:1,order:"key",transform:"value"},i)).total},m=await f(e.previous),h=await f(e.current);a={previous:m,current:h,change:Number.isFinite(m)&&Number.isFinite(h)?h-m:null,percent:U(h,m)}}else throw new Error("Неизвестная команда");return t==="pivot"?a:this.results.set(l,a)}};var _,$=new Map;self.onmessage=async r=>{let{id:t,cmd:e,payload:i}=r.data;if(e==="cancel"){let l=$.get(i);l&&(l.cancelled=!0);return}let n={cancelled:!1};$.set(t,n);try{let l;e==="hello"?l=!0:e==="begin"?_=new P(i):e==="append"?_.append(i):e==="finish"?l=_.finish():l=await _.run(e,i,n),self.postMessage({id:t,value:l})}catch(l){self.postMessage({id:t,error:l.message,name:l.name})}finally{$.delete(t)}};})();\n'], { type: "text/javascript" }));
+          const url = URL.createObjectURL(new Blob(['(()=>{var N=Object.freeze({rows:1e5,columns:96,depth:8,list:128,text:16384,bytes:67108864,config:131072,groups:12e3,updates:3e6,cells:12e3,fanout:64,widgets:32,filters:80,exportBytes:33554432});var B=(r,t)=>Object.prototype.hasOwnProperty.call(r,t);function M(r,t){if(!r)throw new Error(t)}function x(r,t){if(!t)return;if(B(r,t))return r[t];let e=r;for(let i of t.split(".")){if(!e||typeof e!="object"||!B(e,i))return;e=e[i]}return e}var S=r=>r==null||r===""||Array.isArray(r)&&!r.length;function k(r){if(typeof r=="number")return Number.isFinite(new Date(r).getTime())?r:null;if(typeof r!="string")return null;let t=/^(\\d{4})-(\\d\\d)-(\\d\\d)(?:T\\d\\d:\\d\\d(?::\\d\\d(?:\\.\\d{1,3})?)?(?:Z|[+-]\\d\\d:\\d\\d))?$/.exec(r);if(!t)return null;let e=new Date(t[1]+"-"+t[2]+"-"+t[3]+"T00:00:00Z");if(!Number.isFinite(+e)||e.getUTCDate()!==+t[3])return null;let i=Date.parse(r);return Number.isFinite(i)?i:null}function O(r){return r==null?"null":Array.isArray(r)?"a"+JSON.stringify([...new Set(r.map(O))].sort()):typeof r=="object"?typeof r.uuid=="string"?"r"+JSON.stringify(r.uuid):"o"+JSON.stringify(Object.keys(r).sort().map(t=>[t,O(r[t])])):typeof r+":"+JSON.stringify(r)}function A(r){return r==null?"∅":Array.isArray(r)?[...new Set(r.map(A))].sort().join(", ")||"∅":typeof r=="object"?typeof r.uuid=="string"?typeof r.title=="string"?r.title:r.uuid:JSON.stringify(r):typeof r=="boolean"?r?"Да":"Нет":String(r)}function tt(r,t){return Array.isArray(r)?"array":typeof r=="object"?typeof r.uuid=="string"?"reference":"object":typeof r=="string"&&k(r)!==null||typeof r=="number"&&/(?:At|Date|Дата)$/i.test(t)&&Math.abs(r)>=1e11&&k(r)!==null?"date":typeof r}var J=class{constructor(t){this.declared=new Map(t.columns.map(e=>[e.code,e])),this.types=new Map(t.columns.map(e=>[e.code,null])),this.discover=t.includeUnlisted||!t.columns.length}observe(t){if(this.discover)for(let e of Object.keys(t))this.types.has(e)||(M(this.types.size<N.columns,"Слишком много уникальных полей"),this.types.set(e,null));for(let[e,i]of this.types){if(this.declared.get(e)?.type||i==="mixed")continue;let n=x(t,e);if(S(n))continue;let l=tt(n,e);this.types.set(e,i&&i!==l?"mixed":l)}}finish(){return Array.from(this.types,([t,e])=>({code:t,title:t,...this.declared.get(t),type:this.declared.get(t)?.type||e||"string"}))}};function E(r,t){let e=x(r,t.field);if(t.bucket&&t.bucket!=="none"){let l=k(e);if(l===null)e=null;else{let c=new Date(l);t.bucket==="week"&&c.setUTCDate(c.getUTCDate()-(c.getUTCDay()+6)%7);let f=t.bucket==="year"?4:t.bucket==="month"?7:10;e=c.toISOString().slice(0,f)}}let i=Array.isArray(e)&&t.mode!=="set"?t.mode==="first"?e.slice(0,1):e:[e],n=new Map;for(let l of i.length?i:[null]){let c=O(l);n.has(c)||n.set(c,{key:c,text:A(l)})}return[...n.values()]}function z(r,t){let e=[[]];for(let i of t){let n=E(r,i);M(e.length*n.length<=N.fanout,"Превышен лимит комбинаций одной строки"),e=e.flatMap(l=>n.map(c=>[...l,c]))}return e}var L=r=>JSON.stringify(r.map(t=>t.key)),V=(r,t)=>t.map((e,i)=>({dim:r[i],key:e.key}));var W={ne:"eq",notContains:"contains",notIn:"in"};function et(r,t){return r==null?null:t==="number"?typeof r=="number"&&Number.isFinite(r)?r:null:t==="date"?k(r):t==="boolean"?typeof r=="boolean"?r:null:typeof r=="object"&&typeof r.uuid=="string"?r.uuid:typeof r=="object"?O(r):r}function K(r,t){if(!r)return()=>!0;if(r.rules){let o=r.rules.map(s=>K(s,t));return o.length?r.join==="or"?s=>o.some(u=>u(s)):s=>o.every(u=>u(s)):()=>!0}let{field:e,op:i,value:n}=r,l=t.get(e)?.type,c=o=>et(o,l),f=W[i]||i,a=c(Array.isArray(n)?n[0]:n),h=c(Array.isArray(n)?n[1]:null),p=new Set((Array.isArray(n)?n:[n]).map(c)),m=String(n??"").toLocaleLowerCase(),g=o=>{let s=c(o);if(f==="eq"||f==="bool")return s===a&&(s!==null||n===null);if(f==="in")return p.has(s)&&(s!==null||Array.isArray(n)&&n.includes(null));if(s===null)return!1;switch(f){case"gt":return a!==null&&s>a;case"gte":return a!==null&&s>=a;case"lt":return a!==null&&s<a;case"lte":return a!==null&&s<=a;case"between":return a!==null&&h!==null&&s>=a&&s<=h;case"dateRange":{let u=k(o),d=k(n[0]),y=k(n[1]),w=typeof n[1]=="string"&&n[1].length===10?y+864e5-1:y;return u!==null&&d!==null&&y!==null&&u>=d&&u<=w}default:{let u=A(o).toLocaleLowerCase();return f==="starts"?u.startsWith(m):f==="ends"?u.endsWith(m):u.includes(m)}}};return o=>{let s=x(o,e);if(i==="filled"||i==="empty")return S(s)===(i==="empty");let u=Array.isArray(s)?s.some(g):g(s);return W[i]?!u:u}}function Z(r,t){return t.every(e=>{if(e.dim)return E(r,e.dim).some(n=>n.key===e.key);let i=x(r,e.field);return e.index!==void 0?!1:Number.isFinite(i)&&i>=e.low&&(e.inclusive?i<=e.high:i<e.high)})}var rt=()=>new Promise(r=>setTimeout(r,0));function nt(){let r=new Error("Вычисление отменено");throw r.name="AbortError",r}function G(r){r?.cancelled&&nt()}async function j(r,t,e){let i=performance.now()+12;for(let n=0;n<r.length;n++)t(r[n],n),(n&511)===511&&performance.now()>=i&&(await rt(),G(e),i=performance.now()+12);G(e)}var T=class{constructor(t){this.limit=t,this.entries=new Map}get(t){if(!this.entries.has(t))return;let e=this.entries.get(t);return this.entries.delete(t),this.entries.set(t,e),e}set(t,e){return this.entries.delete(t),this.entries.set(t,e),this.entries.size>this.limit&&this.entries.delete(this.entries.keys().next().value),e}};function D(r,t){if(!r.length)return null;let e=(r.length-1)*t,i=Math.floor(e),n=e-i;return n?r[i]*(1-n)+r[i+1]*n:r[i]}function U(r,t){if(!Number.isFinite(r)||!Number.isFinite(t)||t===0)return null;let e=(r-t)/Math.abs(t)*100;return Number.isFinite(e)?e:null}function it(r,t){let e=r.length-1;for(;e>0&&r[e]>t;)e--;return e}function H(r){if(!r.length)return null;let t=r.slice().sort((a,h)=>a-h),e=D(t,.25),i=D(t,.75),n=i-e,l=e-1.5*n,c=i+1.5*n,f=t.filter(a=>a<l||a>c);return{q1:e,q3:i,median:D(t,.5),min:t.find(a=>a>=l),max:t[it(t,c)],lower:l,upper:c,outliers:f}}var I=class{constructor(t){this.m=t,this.n=this.mean=this.m2=this.total=this.correction=0,this.low=1/0,this.high=-1/0,["distinct","mode"].includes(t.op)&&(this.freq=new Map),["median","percentile"].includes(t.op)&&(this.samples=[])}add(t){if(this.m.op==="count"){(!this.m.field||!S(t))&&this.n++;return}if(S(t))return;if(this.freq){let c=O(t),f=this.freq.get(c);f?f.n++:this.freq.set(c,{value:t,n:1});return}if(!Number.isFinite(t))return;if(this.n++,this.samples){this.samples.push(t);return}this.low=Math.min(this.low,t),this.high=Math.max(this.high,t);let i=t-this.mean;this.mean=Number.isFinite(i)?this.mean+i/this.n:this.mean*((this.n-1)/this.n)+t/this.n,this.m2+=i*(t-this.mean);let n=t-this.correction,l=this.total+n;this.correction=l-this.total-n,this.total=l}result(){let t=this.m.op;if(t==="count")return this.n;if(t==="distinct")return this.freq.size;if(t==="mode"){let n=null;for(let l of this.freq.values())(!n||l.n>n.n)&&(n=l);return n?.value??null}if(!this.n)return null;if(this.samples)return D(this.samples.sort((n,l)=>n-l),t==="median"?.5:this.m.p);let i={sum:this.total,avg:this.mean,min:this.low,max:this.high,variance:Math.max(0,this.m2/this.n),stddev:Math.sqrt(Math.max(0,this.m2/this.n))}[t];return Number.isFinite(i)?i:null}};async function R(r,t,e,i){let n=0,l=new Map,c=new I(e.measure);await j(t,o=>{let s=r[o],u=x(s,e.measure.field);c.add(u);let d=z(s,e.dims);n+=d.length,M(n<=N.updates,"Превышен лимит обновлений групп");for(let y of d){let w=L(y),b=l.get(w);b||(M(l.size<N.groups,"Слишком много групп. Уточните фильтр или укрупните период."),b={path:y,acc:new I(e.measure)},l.set(w,b)),b.acc.add(u)}},i);let f=Array.from(l.values(),o=>({path:o.path,value:o.acc.result(),terms:V(e.dims,o.path)})),a=(o,s)=>o.path.map(u=>u.text).join(" / ").localeCompare(s.path.map(u=>u.text).join(" / "),"ru",{numeric:!0});f.sort((o,s)=>{if(e.order==="key")return a(o,s);if(o.value==null||s.value==null)return+(o.value==null)-+(s.value==null)||a(o,s);let u=typeof o.value=="number"&&typeof s.value=="number"?o.value-s.value:A(o.value).localeCompare(A(s.value));return(e.order==="asc"?u:-u)||a(o,s)});let h=f.length,p=f.reduce((o,s)=>o+(Number.isFinite(s.value)?s.value:0),0),m=0,g=null;for(let o of f){let s=o.value;o.raw=s,o.percent=Number.isFinite(s)&&Number.isFinite(p)&&p!==0?s/p*100:null,Number.isFinite(s)&&(m+=s),e.transform==="percent"&&(o.value=o.percent),e.transform==="cumulative"&&(o.value=Number.isFinite(s)&&Number.isFinite(m)?m:null),e.transform==="delta"&&(o.value=U(s,g)),g=s}return f=f.slice(0,e.limit),{kind:"group",groups:f,total:c.result(),rows:t.length,count:h,omitted:h-f.length}}async function Q(r,t,e,i){let n=[],l=[],c=0,f=1/0,a=-1/0,h=(()=>{let o=71;return()=>(o=Math.imul(o,1664525)+1013904223>>>0)/4294967296})();if(await j(t,o=>{let s=r[o],u=x(s,e.x||e.measure.field);if(Number.isFinite(u))if(e.type==="scatter"){let d=x(s,e.y);if(!Number.isFinite(d))return;c++;let y={x:u,y:d,id:o},w=c<=500?c-1:Math.floor(h()*c);w<500&&(l[w]=y)}else n.push(u),f=Math.min(f,u),a=Math.max(a,u)},i),e.type==="scatter")return{kind:"scatter",points:l,count:c,omitted:c-l.length};if(e.type==="box"){let o=H(n);return o&&(o.outlierCount=o.outliers.length,o.outliers=o.outliers.slice(0,64)),{kind:"box",box:o,count:n.length,field:e.x||e.measure.field}}if(!n.length)return{kind:"group",groups:[],count:0,omitted:0};let p=f===a?1:Math.min(e.limit,Math.ceil(Math.sqrt(n.length))),m=(a-f)/p;M(Number.isFinite(m),"Диапазон чисел превышает точность гистограммы");let g=Array.from({length:p},(o,s)=>{let u=f+s*m,d=s===p-1?a:f+(s+1)*m;return{path:[{key:String(s),text:Number(u.toPrecision(4))+"…"+Number(d.toPrecision(4))}],value:0,terms:[{field:e.x||e.measure.field,low:u,high:d,inclusive:s===p-1}]}});for(let o of n)g[m?Math.min(p-1,Math.floor((o-f)/m)):0].value++;return{kind:"group",groups:g,count:p,total:n.length,omitted:0}}function X(r,t){let e=new Map([["[]",[]]]);for(let i of z(r,t))for(let n=1;n<=i.length;n++){let l=i.slice(0,n);e.set(L(l),l)}return e}async function Y(r,t,e,i){let n=new Map([["[]",[]]]),l=new Map([["[]",[]]]),c=new Map,f=0,a=()=>e.measures.map(m=>new I(m));c.set(JSON.stringify(["[]","[]"]),a()),await j(t,m=>{let g=r[m],o=X(g,e.rows),s=X(g,e.cols);M(o.size*s.size<=N.fanout*12,"Слишком много комбинаций в сводной"),f+=o.size*s.size*e.measures.length,M(f<=N.updates,"Слишком много обновлений ячеек. Сократите число мер, уровней или строк.");let u=e.measures.map(d=>x(g,d.field));for(let[d,y]of o){n.set(d,y);for(let[w,b]of s){l.set(w,b);let F=JSON.stringify([d,w]),C=c.get(F);C||(M((c.size+1)*e.measures.length<=N.cells,"Слишком много ячеек сводной. Сократите измерения или выборку."),C=a(),c.set(F,C)),C.forEach((v,q)=>v.add(u[q]))}}},i);let h=Object.create(null);for(let[m,g]of c)h[m]=g.map(o=>o.result());function p(m,g){let o=new Map;for(let[d,y]of m){if(!y.length)continue;let w=L(y.slice(0,-1));o.has(w)||o.set(w,[]),o.get(w).push({key:d,path:y})}let s=[];function u(d){let y=o.get(d)||[],w=b=>h[JSON.stringify(g==="rows"?[b.key,"[]"]:["[]",b.key])]?.[0];y.sort((b,F)=>(e.order==="key"?0:(Number(w(b))-Number(w(F)))*(e.order==="asc"?1:-1))||b.path[b.path.length-1].text.localeCompare(F.path[F.path.length-1].text,"ru",{numeric:!0}));for(let b of y)s.push(b),u(b.key)}return u("[]"),[...s,{key:"[]",path:[]}]}return{kind:"pivot",rows:p(n,"rows"),cols:p(l,"cols"),values:h,rowsCount:t.length}}var P=class{constructor(t){this.rows=[],this.objectIds=[],this.schema=new J(t),this.views=new T(6),this.results=new T(24)}append(t,e){M(this.rows.length+t.length<=N.rows,"Превышен лимит объектов"),e&&this.objectIds.push(...e);for(let i of t)this.schema.observe(i),this.rows.push(i)}finish(){return this.columns=this.schema.finish(),this.fields=new Map(this.columns.map(t=>[t.code,t])),this.all=Uint32Array.from({length:this.rows.length},(t,e)=>e),{columns:this.columns,count:this.rows.length}}async view(t,e){let i=JSON.stringify([t.filters||[],t.terms||[],t.search||"",t.sort||null]),n=this.views.get(i);if(n)return n;let l=(t.filters||[]).filter(Boolean).map(h=>K(h,this.fields)),c=t.terms||[],f=(t.search||"").toLocaleLowerCase();if(!l.length&&!c.length&&!f&&!t.sort)return this.all;let a=[];if(await j(this.all,h=>{let p=this.rows[h];l.every(m=>m(p))&&(!c.length||Z(p,c))&&(!f||this.columns.some(m=>A(x(p,m.code)).toLocaleLowerCase().includes(f)))&&a.push(h)},e),t.sort){let{code:h,desc:p}=t.sort,m=this.fields.get(h)?.type,g=new Intl.Collator("ru",{numeric:!0}),o=s=>{let u=x(s,h);return m==="date"?k(u):u};a.sort((s,u)=>{let d=o(this.rows[s]),y=o(this.rows[u]);if(d==null||y==null)return+(d==null)-+(y==null)||s-u;let w=typeof d=="number"&&typeof y=="number"?d-y:g.compare(A(d),A(y));return(p?-w:w)||s-u})}return this.views.set(i,Uint32Array.from(a))}async run(t,e={},i){if(t==="detail"){let a=this.rows[e.id]??null,h=this.objectIds[e.id];return h===void 0?a:{...a,uuid:h}}let n=await this.view(e,i);if(t==="page"){let a=Math.max(0,e.start||0),h=Math.min(Math.max(1,e.limit||40),2048);return{count:n.length,items:Array.from(n.subarray(a,a+h),p=>({id:p,row:this.rows[p]}))}}if(t==="size")return n.length;let l=JSON.stringify([t,e]),c=this.results.get(l);if(c)return c;let f;if(t==="pivot")f=await Y(this.rows,n,e.spec,i);else if(t==="chart")f=["scatter","histogram","box"].includes(e.w.type)?await Q(this.rows,n,e.w,i):await R(this.rows,n,e.w,i);else if(t==="periods"){let a=async m=>{let g=await this.view({...e,filters:[...e.filters||[],{field:e.field,op:"dateRange",value:m}]},i);return(await R(this.rows,g,{dims:[],measure:e.measure,limit:1,order:"key",transform:"value"},i)).total},h=await a(e.previous),p=await a(e.current);f={previous:h,current:p,change:Number.isFinite(h)&&Number.isFinite(p)?p-h:null,percent:U(p,h)}}else throw new Error("Неизвестная команда");return t==="pivot"?f:this.results.set(l,f)}};var _,$=new Map;self.onmessage=async r=>{let{id:t,cmd:e,payload:i}=r.data;if(e==="cancel"){let l=$.get(i);l&&(l.cancelled=!0);return}let n={cancelled:!1};$.set(t,n);try{let l;e==="hello"?l=!0:e==="begin"?_=new P(i):e==="append"?_.append(i.batch,i.objectIds):e==="finish"?l=_.finish():l=await _.run(e,i,n),self.postMessage({id:t,value:l})}catch(l){self.postMessage({id:t,error:l.message,name:l.name})}finally{$.delete(t)}};})();\n'], { type: "text/javascript" }));
           try {
             this.worker = new Worker(url);
           } finally {
@@ -821,30 +942,38 @@
       else this.data = new Dataset(cfg);
       const budget = { used: 0, max: LIMIT.bytes };
       const projection = cfg.columns.length && !cfg.includeUnlisted ? cfg.columns.map((c) => c.code) : null;
-      for (let start = 0; start < rows.length; start += 512) {
-        checkpoint(this.life);
-        const batch = [];
-        for (let i = start; i < Math.min(rows.length, start + 512); i++) {
-          const row = readOwn(rows, i);
-          check(plain(row), "Строка " + (i + 1) + " должна быть объектом");
-          if (!projection) {
-            batch.push(copyValue(row, budget));
-            continue;
-          }
-          const out = /* @__PURE__ */ Object.create(null);
-          for (const k of projection) {
-            const value = readPath(row, k);
-            if (value !== void 0) {
-              budget.used += 2 * k.length;
-              out[k] = copyValue(value, budget);
+      const keepObjectIds = table && !projection.includes("uuid");
+      let loaded = 0;
+      for await (const rows of pages) {
+        for (let start = 0; start < rows.length; start += 512) {
+          checkpoint(this.life);
+          const batch = [];
+          const objectIds = keepObjectIds ? [] : null;
+          for (let i = start; i < Math.min(rows.length, start + 512); i++) {
+            const row = readOwn(rows, i);
+            check(plain(row), "Строка " + (loaded + i - start + 1) + " должна быть объектом");
+            if (objectIds) objectIds.push(copyValue(readOwn(row, "uuid"), budget));
+            if (!projection) {
+              batch.push(copyValue(row, budget));
+              continue;
             }
+            const out = /* @__PURE__ */ Object.create(null);
+            for (const k of projection) {
+              const value = readPath(row, k);
+              if (value !== void 0) {
+                budget.used += 2 * k.length;
+                out[k] = copyValue(value, budget);
+              }
+            }
+            batch.push(out);
           }
-          batch.push(out);
+          if (this.worker) await this.send("append", { batch, objectIds });
+          else this.data.append(batch, objectIds);
+          loaded += batch.length;
+          progress(loaded, total);
+          if (total > 2e3 && !this.worker) await pause();
         }
-        if (this.worker) await this.send("append", batch);
-        else this.data.append(batch);
-        progress(Math.min(start + 512, rows.length), rows.length);
-        if (rows.length > 2e3 && !this.worker) await pause();
+        checkpoint(this.life);
       }
       checkpoint(this.life);
       return this.worker ? this.send("finish") : this.data.finish();
@@ -879,6 +1008,7 @@
     }
     dispose() {
       this.life.cancelled = true;
+      this.requests.abort();
       this.worker?.terminate();
       this.worker = null;
       this.data = null;
@@ -896,9 +1026,9 @@
     const number = columns.find((c) => c.type === "number"), date = columns.find((c) => c.type === "date");
     if (cfg.autoWidgets && !cfg.widgets.length) {
       const defaults = [{ id: "count", title: "Всего объектов", type: "kpi" }];
-      if (number) defaults.push({ id: "average", title: "Среднее · " + number.title, type: "kpi", measure: { op: "avg", field: number.code } });
-      if (category) defaults.push({ id: "distribution", title: "Распределение · " + category.title, type: "bar", dims: [category.code] });
-      if (date) defaults.push({ id: "trend", title: "Динамика · " + date.title, type: "line", dims: [{ field: date.code, bucket: "month" }], order: "key" });
+      if (number) defaults.push({ id: "average", title: ("Среднее · " + number.title).slice(0, 180), type: "kpi", measure: { op: "avg", field: number.code } });
+      if (category) defaults.push({ id: "distribution", title: ("Распределение · " + category.title).slice(0, 180), type: "bar", dims: [category.code] });
+      if (date) defaults.push({ id: "trend", title: ("Динамика · " + date.title).slice(0, 180), type: "line", dims: [{ field: date.code, bucket: "month" }], order: "key" });
       cfg.widgets = defaults.map(widget);
       cfg.autoWidgets = false;
     }
@@ -1762,6 +1892,7 @@ h2,h3,p{margin:0}.section-head{font-size:16px;letter-spacing:-.02em;margin:18px 
 .grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;align-items:start}.wide{grid-column:span 2}.card-head{padding:15px 16px 6px;display:flex;flex-wrap:nowrap}.card-head h3{font-size:14px;line-height:1.25;letter-spacing:-.02em;flex:1;overflow-wrap:anywhere}.card-head .icon{border:0;width:25px;height:24px;min-height:24px;color:var(--muted);padding:3px}.chart-body{padding:7px 14px 12px}.plot .viz{width:100%;max-height:310px;display:block;color:var(--ink)}.tall .viz{min-height:310px;max-height:500px}.viz [role=button]{cursor:pointer}.viz [role=button]:hover{filter:brightness(.9)}.legend{display:flex;flex-wrap:wrap;gap:5px 13px;font-size:11px;color:var(--muted);margin:4px 0}.legend>span{max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.legend i{display:inline-block;width:8px;height:8px;border-radius:3px;margin-right:5px}
 .empty{padding:20px;color:var(--muted);text-align:center}.notice:not(:empty){padding:8px 12px;background:var(--soft);border-radius:6px;margin:4px 0 12px}.notice.error{color:var(--danger)}.source-line{padding:10px 14px;font-size:11px;color:var(--muted);border-top:1px solid var(--line)}
 .panel{padding:15px;background:var(--card);border:1px solid var(--line);border-radius:9px}
+.load-progress{display:block;width:min(100%,360px);height:12px;accent-color:var(--accent)}
 .dialog-bg{position:absolute;inset:0;z-index:2;background:#16192755;display:grid;place-items:center;padding:16px}
 .dialog{width:min(595px,100%);max-height:90%;display:flex;flex-direction:column;gap:14px;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:18px;box-shadow:0 12px 54px #0002}.dialog>.row{justify-content:space-between}.dialog h2{font-size:20px}.dialog-content{overflow:auto;min-height:0}.dialog-actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:7px}.edit-form,.filter-editor,.menu-list,.detail{display:grid;gap:10px}.menu-list button{justify-content:flex-start}.field{display:grid;gap:4px;min-width:0;font-size:12px;color:var(--muted)}.field input,.field select{width:100%;font-size:13px;color:var(--ink)}.editor-row{align-items:end;margin:4px 0}.editor-row .field{flex:1;min-width:85px}.rule{display:flex;gap:4px;align-items:center;flex-wrap:wrap;margin:7px 0}.rule>select,.rule-values{flex:1;min-width:100px}.rule-values{display:flex;gap:3px}.rule-values>*{width:100%;min-width:0}.group,.edit-form fieldset{border:1px solid var(--line);border-radius:7px;margin:4px 0;padding:8px;min-width:0}.group .group{margin-left:8px}.edit-form legend{font-weight:600}.measure-line{display:flex;align-items:end;gap:6px}.measure-line>.editor-row{flex:1}
 .table-tools{justify-content:space-between;margin:0 0 9px}.table-viewport,.pivot-scroll{overflow:auto;position:relative}.table-viewport{height:clamp(240px,56vh,650px);overflow-anchor:none}.table-viewport.compact{height:230px}.records,.pivot-table{border-collapse:separate;border-spacing:0;width:100%;font-size:12px}.records th,.records td,.pivot-table th,.pivot-table td{padding:5px 9px;white-space:nowrap;border-bottom:1px solid var(--line);text-align:left;max-width:250px;overflow:hidden;text-overflow:ellipsis}.records th,.pivot-table th{background:var(--base);font-weight:600}.records thead th{position:sticky;top:0;z-index:1}.records tbody tr:not(.spacer){height:33px;cursor:pointer}.records tbody tr:hover{background:var(--soft)}.records td{height:33px}.records .spacer td{padding:0;border:0;line-height:0}.th-button,.cell-button{color:var(--ink);min-height:20px;padding:0 2px;font-size:inherit}.cell-button{width:100%;justify-content:flex-end}.pivot-table td{text-align:right}.total{font-weight:700}.measure-label{display:block;font-size:10px;font-weight:400}.pager{justify-content:flex-end;margin-top:8px}
@@ -1808,6 +1939,7 @@ h2,h3,p{margin:0}.section-head{font-size:16px;letter-spacing:-.02em;margin:18px 
       style.textContent = studio_default;
       this.root.append(style);
       this.wrap = el(options.mount ? "div" : "dialog", options.mount ? "embedded" : "backdrop");
+      if (!options.mount) this.wrap.setAttribute("aria-label", cfg.title);
       this.shell = el("section", "shell");
       this.shell.tabIndex = -1;
       this.shell.setAttribute("aria-label", "NSD Analytics Studio");
@@ -1859,18 +1991,19 @@ h2,h3,p{margin:0}.section-head{font-size:16px;letter-spacing:-.02em;margin:18px 
       const { t } = this;
       this.shell.classList.toggle("dark", this.cfg.theme === "dark");
       this.wrap.classList.toggle("full", this.full);
-      this.sidebar.hidden = !this.side;
-      this.layout.classList.toggle("noside", !this.side);
+      const showSidebar = this.side && !!this.columns;
+      this.sidebar.hidden = !showSidebar;
+      this.layout.classList.toggle("noside", !showSidebar);
       this.top.replaceChildren();
       const logo = el("span", "logo");
       logo.append(el("i"), el("i"), el("i"));
       const brand = el("div", "brand");
       brand.append(logo, el("span", "", "NSD Analytics Studio"));
+      if (this.columns) this.top.append(this.btn("Показать или скрыть меню", () => {
+        this.side = !this.side;
+        this.chrome();
+      }, "icon", "menu", true));
       this.top.append(
-        this.btn("Показать или скрыть меню", () => {
-          this.side = !this.side;
-          this.chrome();
-        }, "icon", "menu", true),
         brand,
         el("span", "top-divider"),
         el("span", "top-meta", t("Рабочая область")),
@@ -1890,6 +2023,7 @@ h2,h3,p{margin:0}.section-head{font-size:16px;letter-spacing:-.02em;margin:18px 
         }, "icon", "expand", true),
         this.btn("Закрыть", this.onClose, "icon", "close", true)
       );
+      if (!this.columns) return;
       this.sidebar.replaceChildren(el("p", "side-title", t("Рабочая область")));
       const nav = el("nav", "nav");
       for (const [k, name2] of Object.entries(tabLabels)) {
@@ -1922,19 +2056,42 @@ h2,h3,p{margin:0}.section-head{font-size:16px;letter-spacing:-.02em;margin:18px 
     col(code2) {
       return this.columns?.find((c) => c.code === code2);
     }
-    async load(rows) {
+    async load(data) {
+      this.heading.replaceChildren(el("h1", "", this.cfg.title));
       this.shell.setAttribute("aria-busy", "true");
       this.notice.textContent = this.t("Подготовка данных");
-      const result = await this.session.load(rows, this.cfg, this.options, (n, total) => {
+      const meter = el("progress", "load-progress");
+      meter.setAttribute("aria-label", this.t("Подготовка данных"));
+      this.content.replaceChildren(meter);
+      const progress = (n, total) => {
+        meter.max = Math.max(total, 1);
+        meter.value = n;
         this.notice.textContent = this.t("Подготовка данных") + " · " + this.fmt(n) + " / " + this.fmt(total);
-      });
+      };
+      const method = Array.isArray(data) ? "load" : typeof data === "function" ? "loadTable" : "loadPaged";
+      const result = await this.session[method](data, this.cfg, this.options, progress);
       if (this.closed) return;
+      this.cfg = result.tableConfig ?? this.cfg;
       this.columns = result.columns;
       this.count = result.count;
       this.edit = editors(this.columns, this.t);
       makeDefaults(this.cfg, this.columns);
       this.notice.textContent = "";
       return this.draw();
+    }
+    failLoad(error, retry) {
+      if (this.closed) return;
+      this.session.dispose();
+      this.columns = null;
+      this.content.replaceChildren();
+      this.chrome();
+      this.shell.setAttribute("aria-busy", "false");
+      this.report(error?.name === "AbortError" ? new Error(this.t("Загрузка прервана")) : error);
+      if (retry) {
+        const button2 = this.btn("Повторить загрузку", retry, "primary");
+        this.content.append(button2);
+        button2.focus();
+      }
     }
     query(filters = [], terms = []) {
       return { filters: [this.cfg.filter, ...this.extra, ...filters].filter(Boolean), terms: [...this.terms, ...terms] };
@@ -2062,8 +2219,8 @@ h2,h3,p{margin:0}.section-head{font-size:16px;letter-spacing:-.02em;margin:18px 
         const url = safeUrl(field(row, this.options.urlField || "url"), document.baseURI);
         const actions = [];
         if (this.options.onOpenObject || url) actions.push(this.btn("Открыть карточку", () => {
-          if (this.options.onOpenObject) this.options.onOpenObject(row);
-          else window.open(url, "_blank", "noopener,noreferrer");
+          if (this.options.onOpenObject) return this.options.onOpenObject(row);
+          window.open(url, "_blank", "noopener,noreferrer");
         }, "primary", "arrow"));
         this.dialog(this.t("Исходный объект"), dl, actions);
       } catch (e) {
@@ -2376,7 +2533,6 @@ h2,h3,p{margin:0}.section-head{font-size:16px;letter-spacing:-.02em;margin:18px 
     return { cfg, host: { mount, onOpenObject, storageKey: storageKey2, persistFilterFields, worker, fullscreen, urlField, messages, nonce } };
   }
   async function launch(data, cfg, host) {
-    check(Array.isArray(data), "Ожидается массив объектов");
     close();
     const instance = new Studio(cfg, host, close);
     current = instance;
@@ -2384,22 +2540,34 @@ h2,h3,p{margin:0}.section-head{font-size:16px;letter-spacing:-.02em;margin:18px 
       await instance.load(data);
       return instance.closed ? null : { count: instance.count, mode: instance.session.mode };
     } catch (e) {
-      if (instance.closed && e.name === "AbortError") return null;
-      instance.report(e);
-      instance.shell.setAttribute("aria-busy", "false");
-      instance.session.dispose();
+      if (instance.closed && e?.name === "AbortError") return null;
+      instance.failLoad(e, typeof data === "function" ? () => launch(data, cfg, host) : null);
       throw e;
     }
+  }
+  async function launchRows(data, cfg, host) {
+    check(Array.isArray(data), "Ожидается массив объектов");
+    return launch(data, cfg, host);
   }
   var api = Object.freeze({
     version: "0.1.0",
     open(data, options = {}) {
       const { cfg, host } = split(options);
-      return launch(data, cfg, host);
+      return launchRows(data, cfg, host);
+    },
+    async openPaged(source, options = {}) {
+      check(plain(source), "Ожидается источник страниц");
+      const { cfg, host } = split(options);
+      return launch(source, cfg, host);
+    },
+    async openTable(request, options = {}) {
+      check(typeof request === "function", "Укажите функцию запроса данных списка");
+      const { cfg, host } = split(options);
+      return launch(request, cfg, host);
     },
     update(data) {
       check(current, "Сначала откройте аналитику");
-      return launch(data, current.exportConfig(), current.options);
+      return launchRows(data, current.exportConfig(), current.options);
     },
     close,
     destroy: close,
@@ -2412,5 +2580,5 @@ h2,h3,p{margin:0}.section-head{font-size:16px;letter-spacing:-.02em;margin:18px 
       return current.importConfig(value);
     }
   });
-  if (!window.NSDAnalytics || window.NSDAnalytics.version !== api.version) window.NSDAnalytics = api;
+  if (!window.NSDAnalytics || window.NSDAnalytics.version !== api.version || !window.NSDAnalytics.openTable) window.NSDAnalytics = api;
 })();

@@ -24,6 +24,7 @@ export class Studio {
     this.host=document.createElement('div');this.host.setAttribute('data-nsd-analytics','studio');
     this.root=this.host.attachShadow({mode:'open'});const style=el('style');if(options.nonce)style.nonce=options.nonce;style.textContent=styles;this.root.append(style);
     this.wrap=el(options.mount?'div':'dialog',options.mount?'embedded':'backdrop');
+    if(!options.mount)this.wrap.setAttribute('aria-label',cfg.title);
     this.shell=el('section','shell');this.shell.tabIndex=-1;this.shell.setAttribute('aria-label','NSD Analytics Studio');
     this.top=el('header','top');this.layout=el('div','layout');this.sidebar=el('aside','sidebar');this.main=el('main','main');
     this.heading=el('div','heading');this.notice=el('div','notice');this.notice.setAttribute('role','status');
@@ -46,9 +47,11 @@ export class Studio {
   chrome(){
     const {t}=this;
     this.shell.classList.toggle('dark',this.cfg.theme==='dark');this.wrap.classList.toggle('full',this.full);
-    this.sidebar.hidden=!this.side;this.layout.classList.toggle('noside',!this.side);this.top.replaceChildren();
+    const showSidebar=this.side&&!!this.columns;
+    this.sidebar.hidden=!showSidebar;this.layout.classList.toggle('noside',!showSidebar);this.top.replaceChildren();
     const logo=el('span','logo');logo.append(el('i'),el('i'),el('i'));const brand=el('div','brand');brand.append(logo,el('span','','NSD Analytics Studio'));
-    this.top.append(this.btn('Показать или скрыть меню',()=>{this.side=!this.side;this.chrome();},'icon','menu',true),brand,el('span','top-divider'),el('span','top-meta',t('Рабочая область')),el('span','spacer-flex'),
+    if(this.columns)this.top.append(this.btn('Показать или скрыть меню',()=>{this.side=!this.side;this.chrome();},'icon','menu',true));
+    this.top.append(brand,el('span','top-divider'),el('span','top-meta',t('Рабочая область')),el('span','spacer-flex'),
       this.btn('Переключить тему',()=>{this.cfg.theme=this.cfg.theme==='dark'?'light':'dark';this.chrome();},'icon','sun',true),
       this.btn('На весь экран',async()=>{
         if(this.options.mount){
@@ -56,6 +59,7 @@ export class Studio {
           else await this.host.requestFullscreen();
         }else{this.full=!this.full;this.chrome();}
       },'icon','expand',true),this.btn('Закрыть',this.onClose,'icon','close',true));
+    if(!this.columns)return;
     this.sidebar.replaceChildren(el('p','side-title',t('Рабочая область')));
     const nav=el('nav','nav');for(const [k,name] of Object.entries(tabLabels)){
       const b=this.btn(name,()=>{this.tab=k;this.draw();},k===this.tab?'active':'',tabIcons[k]);if(this.tab===k)b.setAttribute('aria-current','page');nav.append(b);
@@ -72,12 +76,32 @@ export class Studio {
     this.sidebar.append(section,tools);
   }
   col(code){return this.columns?.find(c=>c.code===code);}
-  async load(rows){
+  async load(data){
+    this.heading.replaceChildren(el('h1','',this.cfg.title));
     this.shell.setAttribute('aria-busy','true');this.notice.textContent=this.t('Подготовка данных');
-    const result=await this.session.load(rows,this.cfg,this.options,(n,total)=>{this.notice.textContent=this.t('Подготовка данных')+' · '+this.fmt(n)+' / '+this.fmt(total);});
+    const meter=el('progress','load-progress');
+    meter.setAttribute('aria-label',this.t('Подготовка данных'));
+    this.content.replaceChildren(meter);
+    const progress=(n,total)=>{
+      meter.max=Math.max(total,1);meter.value=n;
+      this.notice.textContent=this.t('Подготовка данных')+' · '+this.fmt(n)+' / '+this.fmt(total);
+    };
+    const method=Array.isArray(data)?'load':typeof data==='function'?'loadTable':'loadPaged';
+    const result=await this.session[method](data,this.cfg,this.options,progress);
     if(this.closed)return;
+    this.cfg=result.tableConfig??this.cfg;
     this.columns=result.columns;this.count=result.count;this.edit=editors(this.columns,this.t);
     makeDefaults(this.cfg,this.columns);this.notice.textContent='';return this.draw();
+  }
+  failLoad(error,retry){
+    if(this.closed)return;
+    this.session.dispose();this.columns=null;this.content.replaceChildren();this.chrome();
+    this.shell.setAttribute('aria-busy','false');
+    this.report(error?.name==='AbortError'?new Error(this.t('Загрузка прервана')):error);
+    if(retry){
+      const button=this.btn('Повторить загрузку',retry,'primary');
+      this.content.append(button);button.focus();
+    }
   }
   query(filters=[],terms=[]){return {filters:[this.cfg.filter,...this.extra,...filters].filter(Boolean),terms:[...this.terms,...terms]};}
   async draw(){
@@ -157,8 +181,8 @@ export class Studio {
       const url=safeUrl(field(row,this.options.urlField||'url'),document.baseURI);
       const actions=[];
       if(this.options.onOpenObject||url)actions.push(this.btn('Открыть карточку',()=>{
-        if(this.options.onOpenObject)this.options.onOpenObject(row);
-        else window.open(url,'_blank','noopener,noreferrer');
+        if(this.options.onOpenObject)return this.options.onOpenObject(row);
+        window.open(url,'_blank','noopener,noreferrer');
       },'primary','arrow'));
       this.dialog(this.t('Исходный объект'),dl,actions);
     }catch(e){this.report(e);}

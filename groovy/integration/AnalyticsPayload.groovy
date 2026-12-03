@@ -5,6 +5,10 @@ import java.nio.charset.StandardCharsets
 class AnalyticsPayload {
     static final int MAX_ROWS = 100000
     static final int MAX_BYTES = 16 * 1024 * 1024
+    static final int MAX_PAGE_ROWS = 2000
+    static final int MAX_PAGE_BYTES = 4 * 1024 * 1024
+
+    private static final List TYPES = ['string', 'number', 'boolean', 'date', 'array', 'object', 'reference', 'mixed'].asImmutable()
 
     static String encode(Iterable records, Collection<String> requestedFields,
                          Closure<Boolean> mayReadRow, Closure<Boolean> mayReadField,
@@ -12,10 +16,52 @@ class AnalyticsPayload {
         if (records == null || requestedFields == null) throw new IllegalArgumentException('Missing input')
         List<String> names = requestedFields.toList().unique()
         if (names.size() > 96 || !names.every { validKey(it) }) throw new IllegalArgumentException('Invalid field list')
-        StringBuilder out = new StringBuilder('[')
-        int count = 0, visited = 0, bytes = 2
+        encodeRows(records, names, mayReadRow, mayReadField, readProjectedField, '[', ']', MAX_ROWS, MAX_BYTES, false)
+    }
+
+    /** The host supplies the same authorized list schema for each page, with total set on the first page. */
+    static String encodeTablePage(Iterable records, Collection<Map> visibleColumns, Integer total, String nextCursor,
+                                  Closure<Boolean> mayReadRow, Closure<Boolean> mayReadField,
+                                  Closure readProjectedField) {
+        if (records == null || !visibleColumns || visibleColumns.size() > 96) {
+            throw new IllegalArgumentException('Invalid list page or column count')
+        }
+        if (total != null && (total < 0 || total > MAX_ROWS)) throw new IllegalArgumentException('Invalid list total')
+        if (nextCursor != null && (!nextCursor || nextCursor.length() > 2048)) {
+            throw new IllegalArgumentException('Invalid list cursor')
+        }
+        List<Map> columns = visibleColumns.collect { column ->
+            if (!(column instanceof Map) || !validKey(column.code) || !(column.type in TYPES)) {
+                throw new IllegalArgumentException('Invalid list column')
+            }
+            [code: column.code, title: columnText(column.title, column.code), type: column.type,
+             unit: columnText(column.unit, '')]
+        }
+        List<String> names = columns.collect { it.code }
+        if (names.toSet().size() != names.size()) throw new IllegalArgumentException('Duplicate list column')
+        if (!names.contains('uuid')) names.add('uuid')
+        String prefix = total == null ? '{"rows":[' :
+            '{"version":1,"total":' + total + ',"columns":' + JsonOutput.toJson(columns) + ',"rows":['
+        String suffix = '],"nextCursor":' + JsonOutput.toJson(nextCursor) + '}'
+        encodeRows(records, names, mayReadRow, mayReadField, readProjectedField, prefix, suffix,
+            MAX_PAGE_ROWS, MAX_PAGE_BYTES, true)
+    }
+
+    private static String columnText(Object value, String fallback) {
+        if (value == null) return fallback
+        if (!(value instanceof CharSequence) || value.length() > 180) throw new IllegalArgumentException('Invalid column label')
+        value.toString()
+    }
+
+    private static String encodeRows(Iterable records, List<String> names, Closure<Boolean> mayReadRow,
+                                     Closure<Boolean> mayReadField, Closure readProjectedField,
+                                     String prefix, String suffix, int maxRows, int maxBytes, boolean table) {
+        StringBuilder out = new StringBuilder(prefix)
+        int count = 0, visited = 0
+        int bytes = prefix.getBytes(StandardCharsets.UTF_8).length + suffix.getBytes(StandardCharsets.UTF_8).length
+        if (bytes > maxBytes) throw new IllegalArgumentException('Payload byte limit exceeded')
         for (record in records) {
-            if (++visited > MAX_ROWS) throw new IllegalArgumentException('Source row limit exceeded')
+            if (++visited > maxRows) throw new IllegalArgumentException('Source row limit exceeded')
             if (mayReadRow.call(record) != true) continue
             Map dto = [:]
             for (String field in names) {
@@ -23,13 +69,16 @@ class AnalyticsPayload {
                     dto[field] = clean(readProjectedField.call(record, field), 0, [nodes: 0])
                 }
             }
+            if (table && (!(dto.uuid instanceof String) || !dto.uuid.trim())) {
+                throw new IllegalArgumentException('List row has no authorized UUID')
+            }
             String entry = JsonOutput.toJson(dto)
             bytes += entry.getBytes(StandardCharsets.UTF_8).length + (count ? 1 : 0)
-            if (bytes > MAX_BYTES) throw new IllegalArgumentException('Payload byte limit exceeded')
+            if (bytes > maxBytes) throw new IllegalArgumentException('Payload byte limit exceeded')
             if (count++) out.append(',')
             out.append(entry)
         }
-        out.append(']').toString()
+        out.append(suffix).toString()
     }
 
     private static boolean validKey(Object k) {

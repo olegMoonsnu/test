@@ -1,6 +1,8 @@
 import {LIMIT,check,copyValue,plain,own,readOwn} from '../utils/data.js';
 import {abort,checkpoint,pause} from '../engines/performance.js';
 import {Dataset} from './dataset.js';
+import {config} from './config.js';
+import {readPages,requestTablePage} from './pages.js';
 
 function readPath(row,code) {
   if(own(row,code)) return readOwn(row,code);
@@ -12,10 +14,37 @@ function readPath(row,code) {
   return value;
 }
 export class Session {
-  constructor() {this.serial=0; this.pending=new Map(); this.life={cancelled:false};this.mode='main';}
+  constructor() {
+    this.serial=0;this.pending=new Map();this.life={cancelled:false};this.mode='main';
+    this.requests=new AbortController();
+  }
   async load(rows,cfg,options={},progress=()=>{}) {
     check(Array.isArray(rows) && rows.length<=LIMIT.rows,'Ожидается массив до 100 000 объектов');
-    if(rows.length>=5000 && options.worker!==false && typeof Worker==='function' && typeof __NSD_WORKER__==='string') {
+    return this.loadBatches([rows],rows.length,cfg,options,progress);
+  }
+  async loadTable(request,cfg,options,progress) {
+    let first=await requestTablePage(request,{cursor:null,signal:this.requests.signal});
+    const {total,columns}=first;
+    check(first.version===1,'Неподдерживаемая версия ответа списка');
+    check(Array.isArray(columns) && columns.length && columns.length<=LIMIT.columns &&
+      columns.every(column=>plain(column) && typeof column.type==='string'),
+      'Сервер должен передать от 1 до 96 колонок списка с типами');
+    const tableConfig=config({...cfg,columns,includeUnlisted:false});
+    const loadPage=params=>{
+      if(params.cursor!==null)return requestTablePage(request,params);
+      const page=first;first=null;return page;
+    };
+    const result=await this.loadPaged({total,loadPage},tableConfig,options,progress,true);
+    return {...result,tableConfig};
+  }
+  async loadPaged({total,loadPage},cfg,options={},progress=()=>{},table=false) {
+    check(Number.isSafeInteger(total) && total>=0 && total<=LIMIT.rows,
+      'Для локального отчёта укажите точное количество от 0 до 100 000 объектов');
+    check(typeof loadPage==='function','Укажите функцию загрузки страницы');
+    return this.loadBatches(readPages(loadPage,total,this.requests.signal),total,cfg,options,progress,table);
+  }
+  async loadBatches(pages,total,cfg,options,progress,table=false) {
+    if(total>=5000 && options.worker!==false && typeof Worker==='function' && typeof __NSD_WORKER__==='string') {
       let timer;
       try {
         const url=URL.createObjectURL(new Blob([__NSD_WORKER__],{type:'text/javascript'}));
@@ -35,20 +64,29 @@ export class Session {
     if(this.worker) await this.send('begin',cfg); else this.data=new Dataset(cfg);
     const budget={used:0,max:LIMIT.bytes};
     const projection=cfg.columns.length && !cfg.includeUnlisted ? cfg.columns.map(c=>c.code) : null;
-    for(let start=0;start<rows.length;start+=512) {
-      checkpoint(this.life);
-      const batch=[];
-      for(let i=start;i<Math.min(rows.length,start+512);i++) {
-        const row=readOwn(rows,i);
-        check(plain(row),'Строка '+(i+1)+' должна быть объектом');
-        if(!projection){batch.push(copyValue(row,budget));continue;}
-        const out=Object.create(null);
-        for(const k of projection){const value=readPath(row,k);if(value!==undefined){budget.used+=2*k.length;out[k]=copyValue(value,budget);}}
-        batch.push(out);
+    const keepObjectIds=table && !projection.includes('uuid');
+    let loaded=0;
+    for await(const rows of pages) {
+      for(let start=0;start<rows.length;start+=512) {
+        checkpoint(this.life);
+        const batch=[];
+        const objectIds=keepObjectIds?[]:null;
+        for(let i=start;i<Math.min(rows.length,start+512);i++) {
+          const row=readOwn(rows,i);
+          check(plain(row),'Строка '+(loaded+i-start+1)+' должна быть объектом');
+          if(objectIds) objectIds.push(copyValue(readOwn(row,'uuid'),budget));
+          if(!projection){batch.push(copyValue(row,budget));continue;}
+          const out=Object.create(null);
+          for(const k of projection){const value=readPath(row,k);if(value!==undefined){budget.used+=2*k.length;out[k]=copyValue(value,budget);}}
+          batch.push(out);
+        }
+        if(this.worker) await this.send('append',{batch,objectIds});
+        else this.data.append(batch,objectIds);
+        loaded+=batch.length;
+        progress(loaded,total);
+        if(total>2000 && !this.worker) await pause();
       }
-      if(this.worker) await this.send('append',batch);else this.data.append(batch);
-      progress(Math.min(start+512,rows.length),rows.length);
-      if(rows.length>2000 && !this.worker) await pause();
+      checkpoint(this.life);
     }
     checkpoint(this.life);
     return this.worker?this.send('finish'):this.data.finish();
@@ -72,6 +110,7 @@ export class Session {
   failAll(error){for(const p of this.pending.values())p.reject(error);this.pending.clear();}
   dispose(){
     this.life.cancelled=true;
+    this.requests.abort();
     this.worker?.terminate();this.worker=null;this.data=null;
     try{abort();}catch(error){this.failAll(error);}
   }

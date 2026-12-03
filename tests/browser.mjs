@@ -7,19 +7,24 @@ import {chromium} from 'playwright-core';
 const browser=await chromium.launch({executablePath:process.env.CHROMIUM_PATH||undefined,headless:true,args:['--no-sandbox','--disable-dev-shm-usage']});
 const ctx=await browser.newContext({viewport:{width:1440,height:960},locale:'ru-RU',acceptDownloads:true});
 const p=await ctx.newPage();p.setDefaultTimeout(15000);
+const demo=pathToFileURL(resolve('demo/index.html')).href;
+const pageUrl=process.env.NSD_BROWSER_DEMO_URL||demo;
+const origin=new URL(pageUrl).origin;
 const errors=[],network=[],passed=[];
-p.on('pageerror',e=>errors.push(e.message));p.on('request',r=>{if(/^https?:/.test(r.url()))network.push(new URL(r.url()).origin);});
+p.on('pageerror',e=>errors.push(e.message));
+p.on('request',r=>{
+  if(/^https?:/.test(r.url())&&new URL(r.url()).origin!==origin)network.push(new URL(r.url()).origin);
+});
 const saved=process.argv.includes('--record'),imageDir=saved?'docs/screenshots':'test-output/screenshots';
 await mkdir(imageDir,{recursive:true});
 const btn=(name)=>p.getByRole('button',{name,exact:true});
 const ready=()=>p.locator('.shell[aria-busy=false]').waitFor();
 const report=async(name,fn)=>{await fn();passed.push(name);console.log('✓ '+name);};
 const modal=()=>p.locator('.dialog');
-const demo=pathToFileURL(resolve('demo/index.html')).href;
 try{
-  await p.goto(demo);await ready();
+  await p.goto(pageUrl);await ready();
   await report('Локальное демо, 14 виджетов, модальное окно и неизменный URL',async()=>{
-    assert.equal(p.url(),demo);assert.equal(await p.locator('.widget').count(),14);
+    assert.equal(p.url(),pageUrl);assert.equal(await p.locator('.widget').count(),14);
     assert.equal(await p.locator('dialog[open]').count(),1);
     assert.equal(await p.locator('.empty').count(),0);
     await p.screenshot({path:imageDir+'/dashboard.png'});
@@ -165,7 +170,104 @@ try{
     const dates=p.locator('input[type=date]');for(const [i,v] of ['2026-01-01','2026-01-31','2026-02-01','2026-02-28'].entries())await dates.nth(i).fill(v);
     await btn('Сравнить периоды').click();await p.getByText(/Предыдущий\s+\d.*Текущий/).waitFor();
   });
-  await report('Браузер не обращался к сети и не выдавал необработанных ошибок',async()=>{
+  await report('Постраничный список в Worker, итог и атрибуты последней страницы',async()=>{
+    const result=await p.evaluate(async()=>{
+      const total=5001;
+      const calls=[];
+      const result=await NSDAnalytics.openPaged({
+        total,
+        loadPage({cursor}){
+          calls.push(cursor);
+          const start=Number(cursor??0),end=Math.min(start+1000,total);
+          const rows=Array.from({length:end-start},(_,i)=>({uuid:'row$'+(start+i)}));
+          if(end===total)rows.at(-1).lateField='Последняя страница';
+          return {rows,nextCursor:end===total?null:String(end)};
+        }
+      },{
+        columns:[{code:'emptyColumn',title:'Пустой столбец',type:'date'}],
+        includeUnlisted:true,
+        widgets:[{type:'kpi',title:'Всего'}]
+      });
+      return {result,calls};
+    });
+    assert.deepEqual(result,{result:{count:5001,mode:'worker'},calls:[null,'1000','2000','3000','4000','5000']});
+    assert.equal((await p.locator('.kpi-body strong').textContent()).replace(/\s/g,''),'5001');
+    await btn('Объекты').click();await ready();
+    await p.locator('.records thead').getByRole('button',{name:'Пустой столбец',exact:true}).waitFor();
+    await p.locator('.records thead').getByRole('button',{name:'lateField',exact:true}).waitFor();
+    await p.getByRole('searchbox').fill('Последняя страница');
+    await p.locator('.records tbody').getByText('Последняя страница',{exact:true}).waitFor();
+  });
+  await report('Модалка таблицы читает JSON, сохраняет схему и открывает карточку по UUID',async()=>{
+    const result=await p.evaluate(()=>NSDAnalytics.openTable(({cursor})=>{
+      const total=5001,start=Number(cursor??0),end=Math.min(start+1000,total);
+      const rows=Array.from({length:end-start},(_,i)=>({
+        uuid:'table$'+(start+i), status:start+i===5000?'Последняя заявка':'Закрыта', internal:'omit'
+      }));
+      const page={rows,nextCursor:end<total?String(end):null};
+      if(cursor===null)Object.assign(page,{version:1,total,columns:[
+        {code:'status',title:'Статус',type:'string'},{code:'dueAt',title:'Срок',type:'date'}
+      ]});
+      return JSON.stringify(page);
+    },{title:'Список заявок',onOpenObject:row=>{window.openedTableObject=row.uuid;}}));
+    assert.deepEqual(result,{count:5001,mode:'worker'});
+    assert.ok(await p.getByRole('dialog',{name:'Список заявок',exact:true}).isVisible());
+    await btn('Объекты').click();await ready();
+    assert.deepEqual(await p.locator('.records thead button').allTextContents(),['Статус','Срок']);
+    await p.getByRole('searchbox').fill('Последняя заявка');
+    const row=p.locator('.records tbody tr[tabindex]').filter({hasText:'Последняя заявка'});
+    await row.waitFor();
+    await row.click();
+    await btn('Открыть карточку').click();
+    assert.equal(await p.evaluate(()=>window.openedTableObject),'table$5000');
+    await btn('Закрыть окно').click();
+    await btn('Экспорт').click();
+    const downloading=p.waitForEvent('download');
+    await btn('JSON').click();
+    const data=await readFile(await (await downloading).path(),'utf8');
+    assert.deepEqual(JSON.parse(data),[{status:'Последняя заявка'}]);
+  });
+  await report('Сбой страницы скрывает неполный отчёт, повтор загружает его заново',async()=>{
+    await p.evaluate(async()=>{
+      const calls=[];window.tableCalls=calls;
+      try{
+        await NSDAnalytics.openTable(({cursor})=>{
+          calls.push(cursor);
+          if(cursor===null)return {version:1,total:2,columns:[{code:'status',type:'string'}],
+            rows:[{uuid:'a',status:'Закрыта'}],nextCursor:'next'};
+          if(calls.length===2)throw new Error('Внутренняя ошибка сервера');
+          return {rows:[{uuid:'b',status:'Открыта'}],nextCursor:null};
+        });
+      }catch(error){window.tableLoadError=error.message;}
+    });
+    assert.match(await p.evaluate(()=>window.tableLoadError),/Не удалось получить данные списка/);
+    assert.equal(await p.getByRole('button',{name:'Экспорт'}).count(),0);
+    assert.equal(await p.locator('.widget').count(),0);
+    await btn('Повторить загрузку').click();
+    await p.locator('.kpi-body strong').waitFor();
+    assert.equal(await p.locator('.kpi-body strong').textContent(),'2');
+    assert.deepEqual(await p.evaluate(()=>window.tableCalls),[null,'next',null,'next']);
+  });
+  await report('Escape отменяет первичный запрос и возвращает фокус кнопке списка',async()=>{
+    await btn('Закрыть').click();
+    await p.evaluate(()=>{
+      const button=document.querySelector('#paged');
+      button.onclick=()=>{
+        window.tableCancelResult=NSDAnalytics.openTable(({signal})=>{
+          window.tablePendingSignal=signal;
+          return new Promise(()=>{});
+        });
+      };
+    });
+    await btn('Загрузить страницами').click();
+    await p.waitForFunction(()=>window.tablePendingSignal);
+    assert.ok(await p.getByRole('progressbar',{name:'Подготовка данных'}).isVisible());
+    await p.keyboard.press('Escape');
+    assert.equal(await p.evaluate(()=>window.tableCancelResult),null);
+    assert.equal(await p.evaluate(()=>window.tablePendingSignal.aborted),true);
+    assert.equal(await p.evaluate(()=>document.activeElement.id),'paged');
+  });
+  await report('Нет внешних запросов и необработанных ошибок страницы',async()=>{
     assert.deepEqual(network,[]);assert.deepEqual(errors,[]);
   });
   const summary={browser:browser.version(),viewport:'1440x960; 390x844',passed:passed.length,scenarios:passed,externalRequests:network.length,pageErrors:errors.length};

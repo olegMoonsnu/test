@@ -4,9 +4,9 @@ export function makeDefaults(cfg,columns) {
   const number=columns.find(c=>c.type==='number'),date=columns.find(c=>c.type==='date');
   if(cfg.autoWidgets && !cfg.widgets.length){
     const defaults=[{id:'count',title:'Всего объектов',type:'kpi'}];
-    if(number)defaults.push({id:'average',title:'Среднее · '+number.title,type:'kpi',measure:{op:'avg',field:number.code}});
-    if(category)defaults.push({id:'distribution',title:'Распределение · '+category.title,type:'bar',dims:[category.code]});
-    if(date)defaults.push({id:'trend',title:'Динамика · '+date.title,type:'line',dims:[{field:date.code,bucket:'month'}],order:'key'});
+    if(number)defaults.push({id:'average',title:('Среднее · '+number.title).slice(0,180),type:'kpi',measure:{op:'avg',field:number.code}});
+    if(category)defaults.push({id:'distribution',title:('Распределение · '+category.title).slice(0,180),type:'bar',dims:[category.code]});
+    if(date)defaults.push({id:'trend',title:('Динамика · '+date.title).slice(0,180),type:'line',dims:[{field:date.code,bucket:'month'}],order:'key'});
     cfg.widgets=defaults.map(widget);cfg.autoWidgets=false;
   }
   if(!cfg.pivot.rows.length && !cfg.pivot.cols.length && cfg.autoPivot!==false && category)cfg.pivot=pivotSpec({...cfg.pivot,rows:[category.code]});

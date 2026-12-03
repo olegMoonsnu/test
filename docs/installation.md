@@ -22,4 +22,6 @@ npm run bench
 
 Для уже установленного Chrome/Chromium укажите переменную `CHROMIUM_PATH` с путём к исполняемому файлу. Браузерный benchmark запускает `node benchmarks/browser.mjs`. Ключ `--record` записывает новые измерения. Без ключа сценарии выводят результат в консоль. Отдельный пример и проверки Groovy запускает `GROOVY_JAR=/path/to/groovy-all-2.4.21.jar bash scripts/test-groovy.sh`.
 
+Если политика браузера блокирует `file://`, запустите HTTP-сервер из корня проекта по инструкции выше и выполните `NSD_BROWSER_DEMO_URL=http://127.0.0.1:8000/demo/ CHROMIUM_PATH="$(command -v chromium)" npm run test:browser`.
+
 Сборка воспроизводима из зафиксированных версий npm. Промышленная загрузка dist, открытие демо, вычисления и экспорт обходятся без npm, сетевых запросов и дополнительного сервера.

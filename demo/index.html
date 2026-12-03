@@ -6,5 +6,5 @@
 <body><main><h1>NSD Analytics Studio</h1><p>Выберите синтетический набор и откройте дашборд. Все операции выполняются в браузере. Чтобы сменить набор, закройте окно аналитики.</p>
 <div class="controls"><label>Набор<select id="dataset"><option value="tickets">Обращения</option><option value="people">Сотрудники</option><option value="assets">Оборудование</option></select></label>
 <label>Объектов<input type="number" min="0" max="100000" value="1000" id="count" list="sizes"><datalist id="sizes"><option>100</option><option>1000</option><option>10000</option><option>50000</option><option>100000</option></datalist></label>
-<button type="button" class="primary" id="launch">Открыть аналитику</button><button id="bench">Измерить открытие</button></div>
+<button type="button" class="primary" id="launch">Открыть аналитику</button><button type="button" id="paged">Загрузить страницами</button><button id="bench">Измерить открытие</button></div>
 <output id="timing" aria-live="polite"></output></main></body></html>

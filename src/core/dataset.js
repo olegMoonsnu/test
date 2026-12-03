@@ -8,10 +8,11 @@ import {relative} from '../engines/statistics.js';
 
 export class Dataset {
   constructor(config) {
-    this.rows=[];this.schema=new Schema(config);this.views=new Cache(6);this.results=new Cache(24);
+    this.rows=[];this.objectIds=[];this.schema=new Schema(config);this.views=new Cache(6);this.results=new Cache(24);
   }
-  append(batch) {
+  append(batch,objectIds) {
     check(this.rows.length+batch.length<=LIMIT.rows,'Превышен лимит объектов');
+    if(objectIds) this.objectIds.push(...objectIds);
     for(const row of batch){this.schema.observe(row);this.rows.push(row);}
   }
   finish() {
@@ -46,7 +47,11 @@ export class Dataset {
     return this.views.set(key,Uint32Array.from(ids));
   }
   async run(command,q={},token) {
-    if(command==='detail') return this.rows[q.id] ?? null;
+    if(command==='detail') {
+      const row=this.rows[q.id]??null;
+      const uuid=this.objectIds[q.id];
+      return uuid===undefined?row:{...row,uuid};
+    }
     const ids=await this.view(q,token);
     if(command==='page') {
       const start=Math.max(0,q.start||0),limit=Math.min(Math.max(1,q.limit||40),2048);
